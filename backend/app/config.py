@@ -144,6 +144,10 @@ DEFAULT_SETTINGS = {
     "scrape_paused_until": "",               # ISO UTC; пусто — не на паузе
     "scrape_stop_requested": "0",
     # прочее
+    # Вторая копия базы — на ДРУГОМ диске (у владельца — внешний WD Elements, D:). 09.12.2026
+    # файловая система C: оказалась повреждена, и испорченными были и база, и все три копии рядом
+    # с ней; пусто — без второй копии
+    "backup_mirror_dir": "D:\\wro-backup",
     "public_url": "http://127.0.0.1:8020",
     "telegram_token": "",
     "telegram_chat_id": "",
@@ -160,7 +164,7 @@ SAFE_KEYS = {
     "olx_category_sale", "olx_category_rent", "olx_city_id", "fetch_mode",
     "olx_category_house_sale", "olx_category_house_rent", "houses_enabled",
     "requests_per_minute", "sources_enabled", "details_per_run", "public_url",
-    "telegram_token", "telegram_chat_id",
+    "telegram_token", "telegram_chat_id", "backup_mirror_dir",
 }
 # Наружу не отдаются даже за паролем — вместо них маска.
 SECRET_KEYS = {"translate_anthropic_key", "translate_google_key",

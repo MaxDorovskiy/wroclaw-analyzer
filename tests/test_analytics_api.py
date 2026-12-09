@@ -728,3 +728,50 @@ def test_network_failed_run_is_retried_later(clean_db, monkeypatch):
     monkeypatch.setattr(M.scraper, "paused_until", lambda db: datetime.utcnow())
     timers[-1][1]()
     assert not M._net_retries and not M._net_timers and not M._net_due
+
+
+def test_backup_is_checked_and_mirrored_empty_files_do_not_push_out_good_ones(clean_db, monkeypatch):
+    """09.12.2026: с 06.12 база не читалась (файловая система C:), а неудачные копии 07–09.12
+    оставили пустые файлы — следующая удачная копия по правилу «три последних» удалила бы все
+    хорошие. И health три дня отвечал ok. Теперь копия проверяется, огрызков нет, вторая копия —
+    на другом диске, беда видна в /api/health."""
+    import sqlite3
+    from datetime import datetime
+    from app import main as M
+    import os
+    import shutil
+    from pathlib import Path
+    from app.settings_store import set_setting
+    tmp_path = Path(os.environ["WRO_DATA"]) / "backup-test"      # общая папка pytest здесь без прав
+    shutil.rmtree(str(tmp_path), ignore_errors=True)
+    data = tmp_path / "data"
+    (data / "backup").mkdir(parents=True)
+    monkeypatch.setattr(M, "DATA_DIR", data)
+    for day in ("2026-12-04", "2026-12-05", "2026-12-06"):          # три хорошие старые копии
+        c = sqlite3.connect(str(data / "backup" / ("wro-%s.db" % day)))
+        c.execute("create table t(x)")
+        c.commit()
+        c.close()                                                   # открытый файл Windows не удалит
+    for day in ("2026-12-07", "2026-12-08"):                        # огрызки неудачных
+        (data / "backup" / ("wro-%s.db" % day)).write_bytes(b"")
+    set_setting(clean_db, "backup_mirror_dir", str(tmp_path / "mirror"))
+    M._backup_state.update(ok=None, error=None, mirror_ok=None, mirror_error=None, bad_old=[])
+    M._backup_db()
+    names = sorted(p.name for p in (data / "backup").glob("wro-*.db"))
+    today = "wro-%s.db" % datetime.now(M.KYIV).strftime("%Y-%m-%d")
+    assert today in names and len(names) == 3 and "wro-2026-12-07.db" not in names
+    assert M._quick_check(data / "backup" / today) == "ok"
+    assert M._backup_state["ok"] is True and M._backup_state["mirror_ok"] is True
+    assert [p.name for p in (tmp_path / "mirror").glob("wro-*.db")] == [today]
+
+    # копия не прошла проверку — её нет, старые на месте, health это видит
+    (data / "backup" / today).unlink()
+    before = sorted(p.name for p in (data / "backup").glob("wro-*.db"))
+    monkeypatch.setattr(M, "_quick_check", lambda p: "database disk image is malformed")
+    M._backup_db()
+    assert sorted(p.name for p in (data / "backup").glob("wro-*.db")) == before
+    assert M._backup_state["ok"] is False and "malformed" in M._backup_state["error"]
+    with TestClient(app) as c:
+        h = c.get("/api/health").json()
+        assert h["ok"] is True and h["healthy"] is False and h["backup"]["ok"] is False
+    M._backup_state.update(ok=None, error=None)

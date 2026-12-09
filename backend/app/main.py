@@ -14,6 +14,8 @@ import os
 import random
 import re
 import secrets
+import shutil
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
@@ -935,9 +937,16 @@ def _frontend_build() -> str:
 
 @app.get("/api/health")
 def api_health():
-    return {"ok": True, "db": str(DB_PATH), "version": VERSION,
+    # ok — «процесс жив» (на него и на pid смотрят safe_restart и install). healthy — «база читается
+    # И последняя копия удалась»: с 06 по 09.12.2026 health отвечал ok при повреждённой базе
+    # (сводка 500, прогоны падали), и сбой три дня не замечали
+    db_ok = _db_state["malformed_since"] is None
+    return {"ok": True, "healthy": db_ok and _backup_state["ok"] is not False,
+            "db": str(DB_PATH), "version": VERSION,
             "started_at": STARTED_AT, "pid": os.getpid(),
-            "commit": CODE_COMMIT, "frontend": _frontend_build()}
+            "commit": CODE_COMMIT, "frontend": _frontend_build(),
+            "db_ok": db_ok, "db_malformed_since": _db_state["malformed_since"],
+            "backup": {k: _backup_state[k] for k in ("ok", "at", "file", "error", "mirror_ok", "mirror_error", "bad_old")}}
 
 
 @app.get("/api/geo")
@@ -1669,42 +1678,120 @@ def _warm_summary():
         # Считаем и только потом кладём поверх. Если сначала удалить старое,
         # то запрос, попавший в эту щель, опять ждёт счёта — ради чего всё и затеялось.
         _cache["summary"] = (datetime.utcnow(), _summary_heavy(db))
+        _db_state["malformed_since"] = None
     except Exception as e:  # noqa: BLE001
         log.warning("подогрев сводки: %s", e)
+        # Повреждённая база отвечала так каждые 2 минуты трое суток (06–09.12.2026), и никто не
+        # видел: наружу — в /api/health
+        if "malformed" in str(e) and not _db_state["malformed_since"]:
+            _db_state["malformed_since"] = datetime.utcnow()
     finally:
         db.close()
 
 
+# Состояние базы и копий для /api/health. 06.12.2026 база повредилась (файловая система C:,
+# см. _backup_db), а снаружи всё выглядело живым: health «ok», сайт открывался.
+BACKUP_KEEP = 3
+_db_state = {"malformed_since": None}
+_backup_state = {"ok": None, "at": None, "file": None, "error": None,
+                 "mirror_ok": None, "mirror_error": None, "bad_old": []}
+
+
+def _quick_check(path: Path) -> str:
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % str(path).replace("\\", "/"), uri=True)
+        try:
+            return c.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.DatabaseError as e:
+        return str(e)
+
+
+def _rotate(folder: Path, keep: int) -> List[str]:
+    """Оставить `keep` последних целых копий. Пустые (огрызки неудачной копии) удаляются и
+    в счёт не идут: 07–09.12.2026 три пустых файла при следующей удачной копии вытеснили
+    бы все три хорошие. Возвращает имена копий, не прошедших проверку (они не удаляются)."""
+    for f in folder.glob("wro-*.db"):
+        if f.stat().st_size == 0:
+            f.unlink()
+    good, bad = [], []
+    for f in sorted(folder.glob("wro-*.db")):
+        (good if _quick_check(f) == "ok" else bad).append(f)
+    for f in good[:-keep]:
+        f.unlink()
+    return [f.name for f in bad]
+
+
 def _backup_db():
-    """Ежедневная копия базы в WRO_DATA/backup, храним три последние.
+    """Ежедневная копия базы в WRO_DATA/backup и вторая — на другом диске, храним по три.
 
     Копии не было вообще ни одной (проверка 09.10.2026). Скрап повторить
     можно, а вот историю цен за месяцы, ручные правки владельца, обране и
     журнал — нет.
 
     VACUUM INTO, а не копирование файла: он делает цельный снимок без WAL и
-    без пустого места, прямо на работающей базе и без блокировки писателей."""
+    без пустого места, прямо на работающей базе и без блокировки писателей.
+
+    09.12.2026: файловая система C: повреждена (Ntfs 55 от 07.12 после нештатного выключения
+    18.11), с 06.12 база не читалась, и испорченными оказались все три копии рядом с ней —
+    уже лёжа на диске. Поэтому копия проверяется сразу (quick_check; не прошла — удаляется),
+    при каждой ротации проверяются и старые, а вторая копия уходит на другой диск."""
     if scraper.is_running():
         return
     out_dir = Path(DATA_DIR) / "backup"
+    dest = out_dir / ("wro-%s.db" % datetime.now(KYIV).strftime("%Y-%m-%d"))
+    if dest.exists() and dest.stat().st_size > 0:
+        return                               # сегодня уже делали
+    _backup_state.update(at=datetime.utcnow(), file=dest.name)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        dest = out_dir / ("wro-%s.db" % datetime.now(KYIV).strftime("%Y-%m-%d"))
-        if dest.exists():
-            return                           # сегодня уже делали
         with _busy_as(u"копія бази"):     # оборванный VACUUM INTO оставил бы огрызок вместо копии
             db = SessionLocal()
             try:
+                mirror = (get_settings(db).get("backup_mirror_dir") or "").strip()
                 db.execute(text("VACUUM INTO :p"), {"p": str(dest).replace("\\", "/")})
             finally:
                 db.close()
-        old_files = sorted(out_dir.glob("wro-*.db"))[:-3]
-        for f in old_files:
-            f.unlink()
-        log.info("копия базы: %s (%.0f МБ), удалено старых %d",
-                 dest.name, dest.stat().st_size / 1e6, len(old_files))
+        check = _quick_check(dest)
+        if check != "ok":
+            raise RuntimeError(u"копия не прошла проверку: %s" % check[:200])
+        bad = _rotate(out_dir, BACKUP_KEEP)
+        _backup_state.update(ok=True, error=None, bad_old=bad)
+        log.info("копия базы: %s (%.0f МБ), проверена; испорченных старых: %s",
+                 dest.name, dest.stat().st_size / 1e6, bad or 0)
     except Exception as e:  # noqa: BLE001 — не смогли скопировать — не повод падать
+        try:
+            if dest.exists():
+                dest.unlink()                # огрызок не оставляем: см. _rotate
+        except OSError:
+            pass
+        _backup_state.update(ok=False, error=str(e)[:300])
         log.error("копия базы не сделана: %s", e)
+        return
+    _backup_mirror(dest, mirror)
+
+
+def _backup_mirror(src: Path, folder: str):
+    if not folder:
+        return
+    try:
+        target = Path(folder)
+        if not Path(target.anchor or ".").exists():
+            raise RuntimeError(u"диска %s нет (внешний диск отключён?)" % (target.anchor or folder))
+        target.mkdir(parents=True, exist_ok=True)
+        dst = target / src.name
+        shutil.copyfile(str(src), str(dst))
+        check = _quick_check(dst)
+        if check != "ok":
+            dst.unlink()
+            raise RuntimeError(u"копия на %s не прошла проверку: %s" % (folder, check[:200]))
+        _rotate(target, BACKUP_KEEP)
+        _backup_state.update(mirror_ok=True, mirror_error=None)
+        log.info("вторая копия базы: %s", dst)
+    except Exception as e:  # noqa: BLE001
+        _backup_state.update(mirror_ok=False, mirror_error=str(e)[:300])
+        log.error("вторая копия базы не сделана: %s", e)
 
 
 def _translate_retry():
