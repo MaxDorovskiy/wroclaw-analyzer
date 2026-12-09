@@ -251,6 +251,50 @@ def test_small_catalog_unknown_answer_is_a_failure_honest_empty_is_not(clean_db,
         assert run.status == ("done" if removed else "failed") and bool(run.full) == bool(removed)
 
 
+def test_unknown_second_page_marks_source_incomplete(clean_db, monkeypatch):
+    """F-012 Codex 18.11.2026: первая страница нормальная, вторая — объект вместо списка items. list() делал
+    из объекта список ключей, страница «читалась», обход считался полным, и снимались 24 из 25 и 99 из 100.
+    Порог «20 активных» защищает только целиком пустой обход."""
+    db = clean_db
+    old = datetime.utcnow() - timedelta(days=5)
+    ad = {"id": 1, "slug": "a-ID1", "estate": "FLAT", "dateCreated": "2026-11-18T10:00:00Z", "title": "T",
+          "totalPrice": {"value": 500000}, "areaInSquareMeters": 50, "roomsNumber": "TWO", "location": {}}
+    pages = {1: {"items": [ad], "pagination": {"totalPages": 2}},
+             2: {"items": {"unexpected": "schema"}, "pagination": {"totalPages": 2}}}
+
+    class FakeFetcher:
+        stats = {"requests": 1, "retries": 0, "blocked": 0, "browser": 0}
+
+        def get_html(self, url, params=None):
+            return '<script id="__NEXT_DATA__" type="application/json">%s</script>' % json.dumps(
+                {"props": {"pageProps": {"data": {"searchAds": pages[params["page"]]}}}})
+
+        def dump(self, *a):
+            pass
+
+        def close(self):
+            pass
+
+    class Oto(Otodom):
+        needs_details = False
+
+    monkeypatch.setattr(scraper, "REGISTRY", {"otodom": Oto})
+    monkeypatch.setattr(scraper, "get_source", lambda name: Oto())
+    monkeypatch.setattr(scraper, "make_fetcher", lambda settings, stop_check=None, dump=False: FakeFetcher())
+    monkeypatch.setattr(scraper, "post_process", lambda db, run=None, kind="sale", with_translate=True: u"")
+    monkeypatch.setattr(scraper, "translate_after_run", lambda: None)
+    for n in (19, 25, 100):
+        db.query(Listing).delete()
+        db.add_all([Listing(source="otodom", source_id=str(1000 + i), offer_type="sale", url="https://x/%d" % i,
+                            title_pl="a", is_active=True, last_seen=old, first_seen=old) for i in range(n)])
+        db.commit()
+        run = db.get(ScrapeRun, scraper.run_scrape("sale", "otodom"))
+        db.expire_all()
+        assert run.status == "failed" and not run.full and run.removed == 0, (n, run.message)
+        assert u"не список" in run.message
+        assert db.query(Listing).filter(Listing.is_active.is_(True), Listing.source_id != "1").count() == n
+
+
 def test_otodom_page_tail_copy_is_not_a_listing(clean_db):
     """Последний, 73-й элемент каждой страницы Otodom — копия первого: тот же slug, дата
     «1999-02-29», служебный id. С 12.10.2026 id один на сутки — и в одну строку базы за

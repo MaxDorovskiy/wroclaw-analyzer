@@ -1305,23 +1305,46 @@ def _retry_after_network(kind: str, sources: str):
         _net_retry_done(kind)
         return
     _net_retries[kind] = n
+    _net_since.setdefault(kind, datetime.utcnow())
     log.warning("прогон %s не достучался до площадок — повтор %d/%d через %d мин",
                 kind, n, NET_RETRY_MAX, NET_RETRY_S // 60)
     _schedule_net_retry(kind, sources, NET_RETRY_S, u"площадки не ответили")
 
 
+# Поколение ожидающего повтора: Timer.cancel() не останавливает уже начавшийся колбэк, и отменённый
+# повтор мог запустить лишний полный обход после удачного обычного прогона (F-015 Codex 06.11.2026:
+# колбэк задержан на проверке паузы, тем временем _net_retry_done — и сбор всё равно стартовал)
+_net_lock = threading.Lock()
+_net_gen: Dict[str, int] = {}
+_net_since: Dict[str, datetime] = {}
+
+
 def _schedule_net_retry(kind: str, sources: str, delay: float, why: str):
     """Один таймер на вид прогона: новый заменяет прежний, лишних запросов к площадке нет."""
-    old = _net_timers.pop(kind, None)
+    with _net_lock:
+        old = _net_timers.pop(kind, None)
+        gen = _net_gen.get(kind, 0) + 1
+        _net_gen[kind] = gen
     if old is not None:
         old.cancel()
 
+    def mine() -> bool:
+        return _net_gen.get(kind) == gen and kind in _net_retries
+
     def again():
-        if kind not in _net_retries:             # тот же вид уже собран обычным прогоном
-            return
+        with _net_lock:
+            if not mine():                       # отменён или заменён новым
+                return
         db = SessionLocal()
         try:
             if scraper.paused_until(db):
+                _net_retry_done(kind)
+                return
+            # обычный прогон того же вида уже прошёл после сбоя — повтор не нужен, даже если он
+            # ещё не успел отменить ожидание (окно между концом прогона и _net_retry_done)
+            since = _net_since.get(kind)
+            if since and db.query(ScrapeRun.id).filter(ScrapeRun.kind == kind, ScrapeRun.status == "done",
+                                                       ScrapeRun.started_at > since).first():
                 _net_retry_done(kind)
                 return
         finally:
@@ -1329,21 +1352,29 @@ def _schedule_net_retry(kind: str, sources: str, delay: float, why: str):
         if scraper.is_running() or scraper.closing():
             _schedule_net_retry(kind, sources, NET_BUSY_S, u"зайнятий інший прогін")
             return
-        _net_timers.pop(kind, None)
-        _net_due.pop(kind, None)
+        with _net_lock:                          # право на старт забирает ровно один колбэк
+            if not mine():
+                return
+            _net_gen[kind] = gen + 1
+            _net_timers.pop(kind, None)
+            _net_due.pop(kind, None)
         _scrape_bg(kind, sources)
     t = threading.Timer(delay, again)
     t.daemon = True
-    _net_timers[kind] = t
-    _net_due[kind] = {"kind": kind, "attempt": _net_retries.get(kind, 0), "of": NET_RETRY_MAX,
-                      "due": datetime.utcnow() + timedelta(seconds=delay), "why": why}
+    with _net_lock:
+        _net_timers[kind] = t
+        _net_due[kind] = {"kind": kind, "attempt": _net_retries.get(kind, 0), "of": NET_RETRY_MAX,
+                          "due": datetime.utcnow() + timedelta(seconds=delay), "why": why}
     t.start()
 
 
 def _net_retry_done(kind: str):
-    _net_retries.pop(kind, None)
-    _net_due.pop(kind, None)
-    t = _net_timers.pop(kind, None)
+    with _net_lock:
+        _net_retries.pop(kind, None)
+        _net_due.pop(kind, None)
+        _net_since.pop(kind, None)
+        _net_gen[kind] = _net_gen.get(kind, 0) + 1
+        t = _net_timers.pop(kind, None)
     if t is not None:
         t.cancel()
 

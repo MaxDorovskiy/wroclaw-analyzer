@@ -729,6 +729,27 @@ def test_network_failed_run_is_retried_later(clean_db, monkeypatch):
     timers[-1][1]()
     assert not M._net_retries and not M._net_timers and not M._net_due
 
+    # F-015 Codex 06.11.2026: колбэк задержался на проверке паузы, а обычный прогон того же вида в эту
+    # же секунду прошёл и снял ожидание — лишнего обхода быть не должно
+    from datetime import timedelta
+    monkeypatch.setattr(M.scraper, "paused_until", lambda db: None)
+    M._scrape_bg("sale", "all")
+    n0 = len(calls)
+
+    def concurrent_success(db):
+        M._net_retry_done("sale")
+        return None
+    monkeypatch.setattr(M.scraper, "paused_until", concurrent_success)
+    timers[-1][1]()
+    assert len(calls) == n0
+    # успех уже в базе, а снять ожидание прогон ещё не успел — повтор видит его и не стартует
+    monkeypatch.setattr(M.scraper, "paused_until", lambda db: None)
+    M._scrape_bg("sale", "all")
+    db.add(ScrapeRun(kind="sale", status="done", started_at=datetime.utcnow() + timedelta(seconds=1)))
+    db.commit()
+    timers[-1][1]()
+    assert len(calls) == n0 + 1 and not M._net_retries and not M._net_timers
+
 
 def test_backup_is_checked_and_mirrored_empty_files_do_not_push_out_good_ones(clean_db, monkeypatch):
     """09.12.2026: с 06.12 база не читалась (файловая система C:), а неудачные копии 07–09.12

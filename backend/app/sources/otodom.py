@@ -82,7 +82,13 @@ def _dig(obj: Any, *keys: str) -> Any:
 def find_search_block(data: dict) -> Tuple[List[dict], dict]:
     try:
         block = data["props"]["pageProps"]["data"]["searchAds"]
-        return list(block.get("items") or []), dict(block.get("pagination") or {})
+        items = block.get("items")
+        # Объект вместо списка: list() превращал его в список КЛЮЧЕЙ, объявлений получалось ноль, а
+        # страница считалась прочитанной — после нормальной первой страницы Codex снял так 99 из 100
+        # (F-012, 18.11.2026). Непонятная страница — ошибка источника, а не пустая страница
+        if items is not None and not isinstance(items, list):
+            raise ValueError(u"выдача Otodom не распознана: searchAds.items — %s, а не список" % type(items).__name__)
+        return list(items or []), dict(block.get("pagination") or {})
     except (KeyError, TypeError):
         pass
     for d in _walk(data):
@@ -229,6 +235,8 @@ class Otodom(Source):
             # 06.11: пустой объект searchAds проходил проверку и снимал малый каталог)
             if not items and not isinstance(_dig(data, "props", "pageProps", "data", "searchAds", "items"), list):
                 raise ValueError(u"выдача Otodom не распознана: нет списка searchAds.items (страница %d)" % page)
+            if any(not isinstance(x, dict) for x in items):
+                raise ValueError(u"выдача Otodom не распознана: в items не объявления (страница %d)" % page)
             total_pages = 0
             try:
                 total_pages = int(pagination.get("totalPages") or 0)
