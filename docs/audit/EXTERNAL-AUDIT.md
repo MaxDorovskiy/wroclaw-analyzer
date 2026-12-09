@@ -48,9 +48,12 @@ RE Analyzer — общего кода нет, общие только решен
    & "C:\ClaudeProjects\wroclaw-analyzer\.venv\Scripts\python.exe" "C:\ClaudeProjects\wroclaw-analyzer\scripts\audit\export_conversations.py" "C:\ai-exchange\wroclaw-analyzer\chats"
    ```
    ```powershell
-   & "C:\ClaudeProjects\wroclaw-analyzer\.venv\Scripts\python.exe" "C:\ClaudeProjects\wroclaw-analyzer\scripts\audit\export_exchange.py" "C:\ai-exchange"
+   & "C:\ClaudeProjects\wroclaw-analyzer\.venv\Scripts\python.exe" "C:\ClaudeProjects\wroclaw-analyzer\scripts\audit\exchange.py" export
    ```
-   Обе печатают «осталось после вычистки: ничего» / «секретов и телефонов не осталось».
+   Обе печатают «осталось после вычистки: ничего» / «секретов, почты и телефонов не осталось».
+   С 09.12.2026 вторая — общий набор скилла `codex-exchange` (`exchange.py`: патчи, снимок, `CODEX.md`,
+   `INBOX.md` со сводкой состояния системы); прежний `export_exchange.py` больше не нужен. Каждую ночь в 02:55
+   сервер сам кладёт сводку `from-claude/STATUS.md` для проверки Codex в 03:00.
 
 2. **Выбрать аудитора и способ передачи.**
    * Агент с доступом к файлам (Codex, Claude Code, Gemini CLI): дать путь

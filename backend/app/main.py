@@ -32,7 +32,7 @@ from sqlalchemy import func, or_, select, text
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-from . import (analytics, dedup, fx, geo, i18n, presentation, questions, rent_analytics,
+from . import (analytics, dedup, fx, geo, i18n, night_status, presentation, questions, rent_analytics,
                scraper, translate)
 from .config import (BASE_DIR, DATA_DIR, DB_PATH, FRONTEND_DIST, HOUSE_OF, KINDS, SAFE_KEYS, SCAN_HOUR_RENT,
                      SCAN_HOURS_SALE, SCAN_JITTER_SEC, SCAN_MINUTE_RENT, SECRET_KEYS,
@@ -1772,6 +1772,19 @@ def _backup_db():
     _backup_mirror(dest, mirror)
 
 
+def _night_status():
+    """Сводка для ночной проверки Codex в 03:00 (решение владельца 09.12.2026), см. night_status."""
+    db = SessionLocal()
+    try:
+        path = night_status.write(db, api_health())
+        if path:
+            log.info("сводка для Codex: %s", path)
+    except Exception as e:  # noqa: BLE001 — сводка не должна ронять сервер
+        log.error("сводка для Codex не записана: %s", e)
+    finally:
+        db.close()
+
+
 def _backup_mirror(src: Path, folder: str):
     if not folder:
         return
@@ -1913,6 +1926,10 @@ def _startup():
     watchdog_scheduler.add_job(_translate_retry, "interval", minutes=60, id="translate-retry",
                                replace_existing=True)
     # 04:30 — внутри ночного окна и после прогона аренды (02:30 + полчаса)
+    # 02:55 — до ночной проверки Codex в 03:00 (аренда в 02:30 к этому времени обычно ещё идёт — это
+    # видно в сводке как running)
+    watchdog_scheduler.add_job(_night_status, CronTrigger(hour=2, minute=55), id="night-status",
+                               replace_existing=True)
     watchdog_scheduler.add_job(_backup_db, CronTrigger(hour=4, minute=30), id="backup",
                                replace_existing=True)
     if not watchdog_scheduler.running:

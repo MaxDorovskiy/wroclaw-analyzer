@@ -1,0 +1,11 @@
+{
+ "project": "wroclaw-analyzer",
+ "title": "Wrocław Analyzer",
+ "base": "b9bcddcf34a10836196ac8f3352d710278cd0832",
+ "codex_src": "scripts/audit/CODEX.md",
+ "snapshot": true,
+ "docs": ["CLAUDE.md", "README.md", "DEFERRED.md"],
+ "exclude": [],
+ "chats": {},
+ "extra_cmd": ["python", "scripts/audit/inbox_extra.py"]
+}

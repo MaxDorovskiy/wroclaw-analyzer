@@ -775,3 +775,25 @@ def test_backup_is_checked_and_mirrored_empty_files_do_not_push_out_good_ones(cl
         h = c.get("/api/health").json()
         assert h["ok"] is True and h["healthy"] is False and h["backup"]["ok"] is False
     M._backup_state.update(ok=None, error=None)
+
+
+def test_night_status_for_codex(clean_db, monkeypatch):
+    """Решение владельца 09.12.2026: Codex проверяет всё сам каждую ночь в 03:00. Сервер в 02:55 кладёт ему
+    сводку — база (quick_check), копии, прогоны за сутки, перевод — без текстов объявлений и контактов."""
+    import os
+    import shutil
+    from pathlib import Path
+    from app import main as M, night_status
+    from app.models import ScrapeRun
+    root = Path(os.environ["WRO_DATA"]) / "exchange-test"
+    shutil.rmtree(str(root), ignore_errors=True)
+    (root / "wroclaw-analyzer").mkdir(parents=True)
+    monkeypatch.setenv("AI_EXCHANGE_ROOT", str(root))
+    clean_db.add(ScrapeRun(kind="sale", status="failed", message=u"otodom: database disk image is malformed"))
+    clean_db.commit()
+    M._night_status()
+    body = (root / "wroclaw-analyzer" / "from-claude" / "STATUS.md").read_text(encoding="utf-8")
+    assert "quick_check" in body and "**ok**" in body and "failed" in body and "malformed" in body
+    assert len(list((root / "wroclaw-analyzer" / "from-claude" / "status").glob("STATUS-*.md"))) == 1
+    monkeypatch.setenv("AI_EXCHANGE_ROOT", str(root / "нет такой"))
+    assert night_status.write(clean_db, {}) is None                 # нет обменной папки — тихо ничего
